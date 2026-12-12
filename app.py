@@ -2,35 +2,192 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from datetime import datetime, timezone
+from collections import deque
 import io
 import json
 import mimetypes
 import os
 import re
-import sqlite3
+import secrets
 import tempfile
 import threading
 import time
-import uuid
 from pathlib import Path
 
 import edge_tts
-import requests
+import httpx
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, render_template, request, stream_with_context
 from gtts import gTTS
+from quart import Quart, Response, g, jsonify, render_template, request, send_file
 
-BASE_DIR = Path(__file__).resolve().parent
+from agent.brain import (
+    compute_backoff_delay,
+    format_friendly_api_error as format_agent_error,
+    get_async_http_client,
+    get_upstream_semaphore,
+    is_rate_limit_error,
+    resume_agent_approval_async,
+    run_agent_stream_async,
+)
+from agent.memory import (
+    BASE_DIR,
+    CONTEXT_HISTORY_LIMIT,
+    CONTEXT_MESSAGE_MAX_CHARS,
+    DB_PATH,
+    create_chat_row,
+    delete_chat_row,
+    generate_chat_title,
+    get_chat_message_count,
+    get_chat_messages,
+    get_chat_row,
+    get_context_before_message,
+    get_last_assistant_message_id,
+    init_db,
+    is_postgres_enabled,
+    list_all_chats,
+    rename_chat_row,
+    replace_assistant_message,
+    save_message_row,
+    truncate_text as _truncate_text,
+)
+from agent.live import (
+    capture_live_jpeg,
+    forward_user_input,
+    is_user_in_control,
+    pause_for_user_control,
+    resume_agent_control,
+    stop_agent_tasks,
+    stop_all_agent_tasks,
+    stream_mjpeg_frames,
+)
+from agent.safety import complete_pending_approval
+
 SYSTEM_PROMPT_PATH = BASE_DIR / "system_prompt.txt"
-DB_PATH = BASE_DIR / "spark_history.db"
 
 load_dotenv(BASE_DIR / ".env")
 
-app = Flask(__name__)
+SPARK_DEV_DEBUG = os.getenv("SPARK_DEV_DEBUG", "0").strip() == "1"
+PUBLIC_MODE = os.getenv("PUBLIC_MODE", "0").strip().lower() in ("1", "true", "yes", "on")
+PUBLIC_ALLOW_HOST_TOOLS = os.getenv("PUBLIC_ALLOW_HOST_TOOLS", "0").strip().lower() in ("1", "true", "yes", "on")
+SESSION_COOKIE_NAME = "agentk_session"
+
+app = Quart(__name__)
 app.json.ensure_ascii = False
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024
-app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0 if SPARK_DEV_DEBUG else 86400
+app.config["TEMPLATES_AUTO_RELOAD"] = SPARK_DEV_DEBUG
+
+
+class SlidingRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by client IP/session."""
+
+    def __init__(self, max_requests: int, window_seconds: float) -> None:
+        self.max_requests = max(1, max_requests)
+        self.window_seconds = max(1.0, window_seconds)
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, key: str) -> tuple[bool, int]:
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._hits.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._hits[key] = bucket
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, int(self.window_seconds - (now - bucket[0])) + 1)
+                return False, retry_after
+            bucket.append(now)
+            if len(self._hits) > 8192:
+                stale = [k for k, q in self._hits.items() if not q or q[-1] <= cutoff]
+                for k in stale[:2048]:
+                    self._hits.pop(k, None)
+        return True, 0
+
+
+_AI_RATE_LIMITER = SlidingRateLimiter(
+    max_requests=int((os.getenv("RATE_LIMIT_MAX_REQUESTS") or "30").strip()),
+    window_seconds=float((os.getenv("RATE_LIMIT_WINDOW_SEC") or "60").strip()),
+)
+_API_RATE_LIMITER = SlidingRateLimiter(
+    max_requests=int((os.getenv("API_BURST_LIMIT") or "240").strip()),
+    window_seconds=float((os.getenv("RATE_LIMIT_WINDOW_SEC") or "60").strip()),
+)
+
+
+def _client_ip() -> str:
+    forwarded = (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+    return forwarded or (request.remote_addr or "127.0.0.1")
+
+
+def is_host_tools_allowed() -> bool:
+    """Return True if local host/desktop/file tools and live screen controls are permitted."""
+    if not PUBLIC_MODE or PUBLIC_ALLOW_HOST_TOOLS:
+        return True
+    admin_secret = (os.getenv("AGENT_K_ADMIN_TOKEN") or "").strip()
+    if admin_secret and secrets.compare_digest(
+        (request.headers.get("X-AgentK-Admin") or "").strip(), admin_secret
+    ):
+        return True
+    return False
+
+
+@app.before_request
+async def _bind_session_and_rate_limit():
+    raw_sid = (
+        request.headers.get("X-AgentK-Session")
+        or request.cookies.get(SESSION_COOKIE_NAME)
+        or ""
+    ).strip()
+    clean_sid = re.sub(r"[^a-zA-Z0-9_-]", "", raw_sid)[:64]
+    if clean_sid:
+        g.agentk_session_id = clean_sid
+        g.set_session_cookie = False
+    else:
+        g.agentk_session_id = secrets.token_urlsafe(24)
+        g.set_session_cookie = True
+
+    if request.path.startswith("/static/"):
+        return None
+
+    rate_key = f"{_client_ip()}:{g.agentk_session_id}"
+    if request.path in ("/api/chat", "/api/agent/approve", "/transcribe", "/tts"):
+        allowed, retry_after = _AI_RATE_LIMITER.allow(f"ai:{rate_key}")
+    elif request.path.startswith(("/chats", "/stop_agent", "/api/")):
+        allowed, retry_after = _API_RATE_LIMITER.allow(f"api:{rate_key}")
+    else:
+        allowed, retry_after = True, 0
+
+    if not allowed:
+        resp = jsonify(
+            {
+                "error": f"Rate limit exceeded (429). Please retry in {retry_after} seconds.",
+                "retry_after": retry_after,
+            }
+        )
+        resp.status_code = 429
+        resp.headers["Retry-After"] = str(retry_after)
+        return resp
+    return None
+
+
+@app.after_request
+async def _apply_cache_and_session_headers(response):
+    if getattr(g, "set_session_cookie", False):
+        response.set_cookie(
+            SESSION_COOKIE_NAME,
+            g.agentk_session_id,
+            httponly=True,
+            samesite="Lax",
+            max_age=60 * 60 * 24 * 30,
+        )
+    if not SPARK_DEV_DEBUG and request.path.startswith("/static/") and response.status_code == 200:
+        response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
+
 
 ALLOWED_ROLES = {"user", "assistant"}
 RETRYABLE_STATUS_CODES = {404, 429, 500, 502, 503, 504}
@@ -66,216 +223,7 @@ _api_key_lock = threading.Lock()
 _active_key_index = 0
 _PLACEHOLDER_KEYS = {"your_api_key_here", "your_key_1", "your_key_2"}
 
-
-def _utc_now() -> str:
-    """Return an ISO-8601 UTC timestamp with microseconds for reliable sorting."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-
-
-def get_db() -> sqlite3.Connection:
-    """Open a SQLite connection to spark_history.db with foreign keys enabled."""
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def init_db() -> None:
-    """Create chats and messages tables if they do not exist."""
-    with get_db() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chats (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                chat_id TEXT NOT NULL,
-                role TEXT NOT NULL,
-                content TEXT NOT NULL,
-                attachment_info TEXT,
-                sources_json TEXT,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                FOREIGN KEY (chat_id) REFERENCES chats(id) ON DELETE CASCADE
-            )
-            """
-        )
-        cols = {
-            row[1]
-            for row in conn.execute("PRAGMA table_info(messages)").fetchall()
-        }
-        if "sources_json" not in cols:
-            conn.execute("ALTER TABLE messages ADD COLUMN sources_json TEXT")
-        conn.commit()
-
-
 init_db()
-
-
-def generate_chat_title(prompt_text: str, attachment_name: str | None = None) -> str:
-    """Build a concise 4-6 word title from the first user message."""
-    cleaned = re.sub(r"\s+", " ", (prompt_text or "").strip())
-    if cleaned and cleaned != "Please analyze and describe this attachment.":
-        words = cleaned.split(" ")
-        title = " ".join(words[:6])
-        if len(words) > 6:
-            title += "..."
-        return title[:60]
-    if attachment_name:
-        return f"Attachment: {attachment_name}"[:60]
-    return "New Chat"
-
-
-def create_chat_row(title: str = "New Chat") -> dict:
-    """Insert a new chat session into SQLite and return it as a dict."""
-    chat_id = str(uuid.uuid4())
-    now = _utc_now()
-    clean_title = (title or "New Chat").strip()[:80] or "New Chat"
-    with get_db() as conn:
-        conn.execute(
-            "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
-            (chat_id, clean_title, now, now),
-        )
-        conn.commit()
-    return {
-        "id": chat_id,
-        "title": clean_title,
-        "created_at": now,
-        "updated_at": now,
-    }
-
-
-def get_chat_row(chat_id: str) -> dict | None:
-    """Fetch a single chat metadata row by ID."""
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, title, created_at, updated_at FROM chats WHERE id = ?",
-            (chat_id,),
-        ).fetchone()
-    return dict(row) if row else None
-
-
-def save_message_row(
-    chat_id: str,
-    role: str,
-    content: str,
-    attachment_info: str | None = None,
-    sources: list[dict[str, str]] | None = None,
-) -> int:
-    """Insert a message into SQLite and update the parent chat's updated_at."""
-    now = _utc_now()
-    sources_json = json.dumps(sources, ensure_ascii=False) if sources else None
-    with get_db() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO messages (chat_id, role, content, attachment_info, sources_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (chat_id, role, content, attachment_info, sources_json, now),
-        )
-        conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
-        conn.commit()
-        return int(cur.lastrowid)
-
-
-CONTEXT_HISTORY_LIMIT = 6
-CONTEXT_MESSAGE_MAX_CHARS = 500
-
-
-def _truncate_text(text: str, max_chars: int = CONTEXT_MESSAGE_MAX_CHARS) -> str:
-    """Truncate prior history messages to keep multi-turn Gemini calls fast."""
-    if len(text) <= max_chars:
-        return text
-    return text[:max_chars].rstrip() + "..."
-
-
-def get_context_before_message(
-    chat_id: str,
-    target_message_id: int | None,
-    limit: int = CONTEXT_HISTORY_LIMIT,
-    max_chars: int = CONTEXT_MESSAGE_MAX_CHARS,
-) -> list[dict[str, str]]:
-    """Return up to `limit` prior messages in chronological (id ASC) order, truncated for speed."""
-    with get_db() as conn:
-        if target_message_id is not None:
-            rows = conn.execute(
-                """
-                SELECT role, content
-                FROM (
-                    SELECT id, role, content
-                    FROM messages
-                    WHERE chat_id = ? AND id < ?
-                    ORDER BY id DESC
-                    LIMIT ?
-                )
-                ORDER BY id ASC
-                """,
-                (chat_id, target_message_id, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT role, content
-                FROM (
-                    SELECT id, role, content
-                    FROM messages
-                    WHERE chat_id = ?
-                    ORDER BY id DESC
-                    LIMIT ?
-                )
-                ORDER BY id ASC
-                """,
-                (chat_id, limit),
-            ).fetchall()
-    return [
-        {"role": r["role"], "content": _truncate_text(r["content"], max_chars)}
-        for r in rows
-    ]
-
-
-def replace_assistant_message(
-    chat_id: str,
-    new_content: str,
-    target_message_id: int | None = None,
-    sources: list[dict[str, str]] | None = None,
-) -> int:
-    """Replace an existing assistant message in SQLite instead of creating duplicates."""
-    now = _utc_now()
-    sources_json = json.dumps(sources, ensure_ascii=False) if sources else None
-    with get_db() as conn:
-        if target_message_id is None:
-            row = conn.execute(
-                """
-                SELECT id FROM messages
-                WHERE chat_id = ? AND role = 'assistant'
-                ORDER BY id DESC
-                LIMIT 1
-                """,
-                (chat_id,),
-            ).fetchone()
-            target_message_id = int(row["id"]) if row else None
-
-        if target_message_id is not None:
-            conn.execute(
-                """
-                UPDATE messages
-                SET content = ?, sources_json = ?, created_at = ?
-                WHERE id = ? AND chat_id = ?
-                """,
-                (new_content, sources_json, now, target_message_id, chat_id),
-            )
-            conn.execute("UPDATE chats SET updated_at = ? WHERE id = ?", (now, chat_id))
-            conn.commit()
-            return target_message_id
-
-    return save_message_row(chat_id, "assistant", new_content, sources=sources)
 
 
 def load_system_prompt() -> str:
@@ -386,48 +334,6 @@ def is_key_rotation_error(status_code: int, err_msg: str = "") -> bool:
     )
 
 
-def call_gemini_with_rotation(build_request_fn, model_candidates: list[str] | None = None):
-    """Centralized helper for non-streaming Gemini requests with silent API-key & model rotation."""
-    rotated_keys = get_rotated_api_keys()
-    if not rotated_keys:
-        raise RuntimeError("No API keys configured in the .env file.")
-
-    models = model_candidates or build_model_candidates()
-    total_keys = len(rotated_keys)
-    last_error = "No AI models available."
-    seen_status_codes: list[int] = []
-
-    for model in models:
-        for key_slot, api_key in rotated_keys:
-            for attempt in range(2):
-                try:
-                    url, headers, payload, timeout = build_request_fn(model, api_key)
-                    resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-                except requests.RequestException as exc:
-                    last_error = f"Failed to reach Gemini API for {model}: {exc}"
-                    seen_status_codes.append(0)
-                    if attempt == 0:
-                        time.sleep(0.4)
-                    else:
-                        advance_active_api_key(key_slot, total_keys)
-                    continue
-
-                if resp.status_code == 200:
-                    return resp.json() or {}
-
-                last_error = f"Gemini API returned {resp.status_code} for {model}: {resp.text[:250]}"
-                seen_status_codes.append(resp.status_code)
-                if is_key_rotation_error(resp.status_code, last_error) or resp.status_code == 404:
-                    advance_active_api_key(key_slot, total_keys)
-                    break
-                if attempt == 0:
-                    time.sleep(0.4)
-                else:
-                    advance_active_api_key(key_slot, total_keys)
-
-    raise RuntimeError(format_friendly_api_error(seen_status_codes, last_error))
-
-
 def build_model_candidates() -> list[str]:
     """Return ordered, deduplicated list of primary and fallback models."""
     primary = (os.getenv("AI_MODEL") or "gemini-flash-lite-latest").strip()
@@ -446,11 +352,11 @@ def format_friendly_api_error(status_codes: list[int], raw_error: str) -> str:
     lower = (raw_error or "").lower()
     if 429 in status_codes or "resource_exhausted" in lower or "quota" in lower or "rate limit" in lower:
         return (
-            "Spark AI's free API quota or rate limit was temporarily reached across available models. "
+            "Spark AI's free API quota or rate limit was temporarily reached across available models (429). "
             "Please wait a moment and try again."
         )
     if 401 in status_codes or 403 in status_codes:
-        return "API key authentication failed. Please check AI_API_KEY in your .env file."
+        return "API key authentication failed. Please check GEMINI_API_KEYS in your .env file."
     if 503 in status_codes or "high demand" in lower or "unavailable" in lower:
         return "Spark AI's models are temporarily busy due to high demand. Please retry in a few seconds."
     if status_codes and all(code == 0 for code in status_codes):
@@ -458,60 +364,111 @@ def format_friendly_api_error(status_codes: list[int], raw_error: str) -> str:
     return "Spark AI could not generate a response right now. Please try again in a moment."
 
 
-def _stream_single_model(api_url: str, headers: dict[str, str], model: str, full_messages: list[dict[str, str]]):
-    """Stream tokens for one model; returns ('ok', None) or ('retryable'|'fatal', error_msg)."""
-    body = {
-        "model": model,
-        "messages": full_messages,
-        "stream": True,
-    }
+async def call_gemini_with_rotation_async(build_request_fn, model_candidates: list[str] | None = None):
+    """Pooled async helper for non-streaming Gemini calls with rotation & exponential backoff."""
+    rotated_keys = get_rotated_api_keys()
+    if not rotated_keys:
+        raise RuntimeError("No API keys configured in the .env file.")
+
+    models = model_candidates or build_model_candidates()
+    total_keys = len(rotated_keys)
+    last_error = "No AI models available."
+    seen_status_codes: list[int] = []
+    client = get_async_http_client()
+    sem = get_upstream_semaphore()
+
+    for model in models:
+        for key_slot, api_key in rotated_keys:
+            for attempt in range(2):
+                try:
+                    url, headers, payload, timeout = await build_request_fn(model, api_key)
+                    read_to = timeout[1] if isinstance(timeout, tuple) else float(timeout)
+                    async with sem:
+                        resp = await client.post(url, headers=headers, json=payload, timeout=read_to)
+                except httpx.HTTPError as exc:
+                    last_error = f"Failed to reach Gemini API for {model}: {exc}"
+                    seen_status_codes.append(0)
+                    if attempt == 0:
+                        await asyncio.sleep(compute_backoff_delay(attempt))
+                    else:
+                        advance_active_api_key(key_slot, total_keys)
+                    continue
+
+                if resp.status_code == 200:
+                    return resp.json() or {}
+
+                last_error = f"Gemini API returned {resp.status_code} for {model}: {resp.text[:250]}"
+                seen_status_codes.append(resp.status_code)
+                if is_key_rotation_error(resp.status_code, last_error) or resp.status_code == 404:
+                    advance_active_api_key(key_slot, total_keys)
+                    if resp.status_code == 429 and attempt == 0:
+                        await asyncio.sleep(compute_backoff_delay(attempt))
+                    break
+                if attempt == 0:
+                    await asyncio.sleep(compute_backoff_delay(attempt))
+                else:
+                    advance_active_api_key(key_slot, total_keys)
+
+    raise RuntimeError(format_friendly_api_error(seen_status_codes, last_error))
+
+
+async def _stream_single_model_async(
+    api_url: str,
+    headers: dict[str, str],
+    model: str,
+    full_messages: list[dict[str, str]],
+    outcome: dict[str, Any],
+):
+    """Async SSE generator using pooled httpx.AsyncClient for OpenAI-compatible streams."""
+    body = {"model": model, "messages": full_messages, "stream": True}
     emitted_token = False
+    client = get_async_http_client()
 
     try:
-        with requests.post(
+        async with client.stream(
+            "POST",
             api_url,
             headers=headers,
             json=body,
-            stream=True,
-            timeout=(10, 120),
+            timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=15.0),
         ) as resp:
             if resp.status_code != 200:
-                detail = resp.text[:300].strip()
+                detail = (await resp.aread()).decode("utf-8", errors="replace")[:300].strip()
                 msg = f"AI API returned status {resp.status_code} for {model}. {detail}"
                 kind = "retryable" if resp.status_code in RETRYABLE_STATUS_CODES else "fatal"
-                return kind, resp.status_code, msg, emitted_token
+                outcome.update(kind=kind, status_code=resp.status_code, err_msg=msg, emitted_token=emitted_token)
+                return
 
-            # Decode raw bytes explicitly as UTF-8 so Tamil text is never corrupted.
-            for raw_line in resp.iter_lines(decode_unicode=False):
-                if not raw_line:
+            async for raw_line in resp.aiter_lines():
+                line = (raw_line or "").strip()
+                if not line or not line.startswith("data:"):
                     continue
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-
                 data_str = line[len("data:"):].strip()
                 if data_str == "[DONE]":
-                    return "ok", 200, "", emitted_token
-
+                    outcome.update(kind="ok", status_code=200, err_msg="", emitted_token=emitted_token)
+                    return
                 try:
                     chunk = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
-
                 choices = chunk.get("choices") or []
                 if not choices:
                     continue
-
                 delta = choices[0].get("delta") or {}
                 token = delta.get("content")
                 if token:
                     emitted_token = True
                     yield format_sse({"token": token})
 
-            return "ok", 200, "", emitted_token
-    except requests.RequestException as exc:
+            outcome.update(kind="ok", status_code=200, err_msg="", emitted_token=emitted_token)
+    except httpx.HTTPError as exc:
         kind = "fatal" if emitted_token else "retryable"
-        return kind, 0, f"Failed to reach AI API for {model}: {exc}", emitted_token
+        outcome.update(
+            kind=kind,
+            status_code=0,
+            err_msg=f"Failed to reach AI API for {model}: {exc}",
+            emitted_token=emitted_token,
+        )
 
 
 def _guess_mime_type(filename: str, provided_mime: str | None) -> str:
@@ -522,14 +479,15 @@ def _guess_mime_type(filename: str, provided_mime: str | None) -> str:
     return guessed or "application/octet-stream"
 
 
-def _upload_to_gemini_files_api(
+async def _upload_to_gemini_files_api_async(
     api_key: str,
     file_path: str,
     filename: str,
     mime_type: str,
 ) -> tuple[str, str]:
-    """Upload a larger file/video to Gemini Files API and wait until ACTIVE."""
+    """Upload a larger file/video to Gemini Files API asynchronously via httpx."""
     file_size = os.path.getsize(file_path)
+    client = get_async_http_client()
     start_headers = {
         "x-goog-api-key": api_key,
         "X-Goog-Upload-Protocol": "resumable",
@@ -538,36 +496,32 @@ def _upload_to_gemini_files_api(
         "X-Goog-Upload-Header-Content-Type": mime_type,
         "Content-Type": "application/json",
     }
-    start_resp = requests.post(
+    start_resp = await client.post(
         GEMINI_UPLOAD_URL,
         headers=start_headers,
         json={"file": {"display_name": filename}},
-        timeout=(10, 30),
+        timeout=30.0,
     )
     if start_resp.status_code not in (200, 201):
-        raise RuntimeError(
-            f"Gemini Files API init failed ({start_resp.status_code}): {start_resp.text[:250]}"
-        )
+        raise RuntimeError(f"Gemini Files API init failed ({start_resp.status_code}): {start_resp.text[:250]}")
 
     upload_url = start_resp.headers.get("X-Goog-Upload-URL")
     if not upload_url:
         raise RuntimeError("Gemini Files API did not return an upload URL.")
 
-    with open(file_path, "rb") as file_handle:
-        upload_resp = requests.post(
-            upload_url,
-            headers={
-                "Content-Length": str(file_size),
-                "X-Goog-Upload-Offset": "0",
-                "X-Goog-Upload-Command": "upload, finalize",
-            },
-            data=file_handle,
-            timeout=(15, 300),
-        )
+    file_bytes = await asyncio.to_thread(Path(file_path).read_bytes)
+    upload_resp = await client.post(
+        upload_url,
+        headers={
+            "Content-Length": str(file_size),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        content=file_bytes,
+        timeout=300.0,
+    )
     if upload_resp.status_code not in (200, 201):
-        raise RuntimeError(
-            f"Gemini Files API upload failed ({upload_resp.status_code}): {upload_resp.text[:250]}"
-        )
+        raise RuntimeError(f"Gemini Files API upload failed ({upload_resp.status_code}): {upload_resp.text[:250]}")
 
     file_info = (upload_resp.json() or {}).get("file") or {}
     file_name = file_info.get("name")
@@ -581,11 +535,11 @@ def _upload_to_gemini_files_api(
     while state == "PROCESSING":
         if time.monotonic() > deadline:
             raise RuntimeError("Timed out waiting for uploaded video/file to finish processing.")
-        time.sleep(1.5)
-        poll_resp = requests.get(
+        await asyncio.sleep(1.5)
+        poll_resp = await client.get(
             f"{GEMINI_API_BASE}/{file_name}",
             headers={"x-goog-api-key": api_key},
-            timeout=15,
+            timeout=15.0,
         )
         if poll_resp.status_code != 200:
             raise RuntimeError(f"Failed polling Gemini file status ({poll_resp.status_code}).")
@@ -599,17 +553,18 @@ def _upload_to_gemini_files_api(
     return file_name, file_uri
 
 
-def _delete_gemini_file(api_key: str, file_name: str | None) -> None:
-    """Best-effort cleanup for temporary remote Gemini Files API uploads."""
+async def _delete_gemini_file_async(api_key: str, file_name: str | None) -> None:
+    """Best-effort async cleanup for temporary remote Gemini Files API uploads."""
     if not file_name:
         return
     try:
-        requests.delete(
+        client = get_async_http_client()
+        await client.delete(
             f"{GEMINI_API_BASE}/{file_name}",
             headers={"x-goog-api-key": api_key},
-            timeout=10,
+            timeout=10.0,
         )
-    except requests.RequestException:
+    except httpx.HTTPError:
         pass
 
 
@@ -683,15 +638,16 @@ def _extract_grounding_info(
     return used_search
 
 
-def _stream_single_gemini_native(
+async def _stream_single_gemini_native_async(
     api_key: str,
     model: str,
     system_prompt: str,
     messages: list[dict[str, str]],
-    media_part: dict | None = None,
-    use_web_search: bool = False,
+    media_part: dict | None,
+    use_web_search: bool,
+    outcome: dict[str, Any],
 ):
-    """Stream tokens using Gemini's native v1beta SSE endpoint with optional Google Search grounding."""
+    """Stream tokens asynchronously from Gemini's native v1beta SSE endpoint using httpx."""
     contents = []
     for idx, msg in enumerate(messages):
         gemini_role = "model" if msg["role"] == "assistant" else "user"
@@ -715,48 +671,52 @@ def _stream_single_gemini_native(
     sources: list[dict[str, str]] = []
     seen_urls: set[str] = set()
     searched_web = False
+    client = get_async_http_client()
 
     try:
-        with requests.post(
+        async with client.stream(
+            "POST",
             url,
             headers=headers,
             json=body,
-            stream=True,
-            timeout=(15, 180),
+            timeout=httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0),
         ) as resp:
             if resp.status_code == 400 and use_web_search:
-                # If this model rejects google_search tool, retry without grounding.
-                return (
-                    "retry_without_search",
-                    resp.status_code,
-                    f"Model {model} rejected search tool",
-                    emitted_token,
-                    [],
-                    False,
+                outcome.update(
+                    kind="retry_without_search",
+                    status_code=resp.status_code,
+                    err_msg=f"Model {model} rejected search tool",
+                    emitted_token=emitted_token,
+                    sources=[],
+                    searched_web=False,
                 )
+                return
 
             if resp.status_code != 200:
-                detail = resp.text[:300].strip()
+                detail = (await resp.aread()).decode("utf-8", errors="replace")[:300].strip()
                 msg = f"AI API returned status {resp.status_code} for {model}. {detail}"
                 kind = "retryable" if resp.status_code in RETRYABLE_STATUS_CODES else "fatal"
-                return kind, resp.status_code, msg, emitted_token, [], False
+                outcome.update(
+                    kind=kind,
+                    status_code=resp.status_code,
+                    err_msg=msg,
+                    emitted_token=emitted_token,
+                    sources=[],
+                    searched_web=False,
+                )
+                return
 
-            for raw_line in resp.iter_lines(decode_unicode=False):
-                if not raw_line:
+            async for raw_line in resp.aiter_lines():
+                line = (raw_line or "").strip()
+                if not line or not line.startswith("data:"):
                     continue
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line.startswith("data:"):
-                    continue
-
                 data_str = line[len("data:"):].strip()
                 if not data_str or data_str == "[DONE]":
                     continue
-
                 try:
                     chunk = json.loads(data_str)
                 except json.JSONDecodeError:
                     continue
-
                 candidates = chunk.get("candidates") or []
                 if not candidates:
                     continue
@@ -771,13 +731,27 @@ def _stream_single_gemini_native(
                         emitted_token = True
                         yield format_sse({"token": text})
 
-            return "ok", 200, "", emitted_token, sources, searched_web
-    except requests.RequestException as exc:
+            outcome.update(
+                kind="ok",
+                status_code=200,
+                err_msg="",
+                emitted_token=emitted_token,
+                sources=sources,
+                searched_web=searched_web,
+            )
+    except httpx.HTTPError as exc:
         kind = "fatal" if emitted_token else "retryable"
-        return kind, 0, f"Failed to reach AI API for {model}: {exc}", emitted_token, [], False
+        outcome.update(
+            kind=kind,
+            status_code=0,
+            err_msg=f"Failed to reach AI API for {model}: {exc}",
+            emitted_token=emitted_token,
+            sources=[],
+            searched_web=False,
+        )
 
 
-def stream_ai_response(
+async def stream_ai_response_async(
     messages: list[dict[str, str]],
     attachment: dict | None = None,
     chat_id: str | None = None,
@@ -786,17 +760,10 @@ def stream_ai_response(
     retry_message_id: int | None = None,
     user_message_id: int | None = None,
     web_search_mode: str = "auto",
+    session_id: str | None = None,
+    public_mode: bool = False,
 ):
-    """Call the AI API with silent API-key rotation and model fallback, yielding SSE chunks."""
-    api_url = (os.getenv("AI_API_URL") or "https://api.openai.com/v1/chat/completions").strip()
-    rotated_keys = get_rotated_api_keys()
-
-    if not rotated_keys:
-        yield format_sse({
-            "error": "No API keys configured in the .env file."
-        })
-        return
-
+    """Non-blocking ASGI SSE generator for Agent K LangGraph or multimodal Gemini REST."""
     if chat_id:
         yield format_sse({
             "meta": {
@@ -806,9 +773,75 @@ def stream_ai_response(
             }
         })
 
-    system_prompt = load_system_prompt()
+    if attachment is None and messages:
+        agent_prompt = messages[-1]["content"]
+        if web_search_mode == "on":
+            agent_prompt = (
+                f"{agent_prompt}\n\n"
+                "[Web Search Mode: ON — use `web_scraper` to look up live details if helpful.]"
+            )
+        try:
+            async for event in run_agent_stream_async(
+                agent_prompt,
+                chat_id=chat_id,
+                context_history=messages[:-1],
+                session_id=session_id,
+                public_mode=public_mode,
+            ):
+                if event.get("done"):
+                    full_reply = (event.get("reply") or "").strip()
+                    sources = event.get("sources") or []
+                    saved_assistant_id = None
+                    if chat_id and full_reply:
+                        if is_retry:
+                            saved_assistant_id = await asyncio.to_thread(
+                                replace_assistant_message,
+                                chat_id,
+                                full_reply,
+                                retry_message_id,
+                                sources or None,
+                            )
+                        else:
+                            saved_assistant_id = await asyncio.to_thread(
+                                save_message_row,
+                                chat_id,
+                                "assistant",
+                                full_reply,
+                                None,
+                                sources or None,
+                            )
+                    yield format_sse({
+                        "done": True,
+                        "chat_id": chat_id,
+                        "chat_title": chat_title,
+                        "assistant_message_id": saved_assistant_id,
+                        "searched_web": bool(sources),
+                        "sources": sources,
+                        "model_used": event.get("model_used", ""),
+                        "used_fallback": bool(event.get("used_fallback")),
+                    })
+                    return
+                yield format_sse(event)
+            return
+        except Exception as exc:
+            err_raw = str(exc)
+            err_payload = {"error": format_agent_error(err_raw)}
+            if is_rate_limit_error(err_raw):
+                err_payload["status_code"] = 429
+            yield format_sse(err_payload)
+            return
+
+    api_url = (os.getenv("AI_API_URL") or "https://api.openai.com/v1/chat/completions").strip()
+    rotated_keys = get_rotated_api_keys()
+
+    if not rotated_keys:
+        yield format_sse({"error": "No API keys configured in the .env file."})
+        return
+
+    system_prompt = await asyncio.to_thread(load_system_prompt)
     temp_path = attachment.get("temp_path") if attachment else None
     uploaded_by_key: dict[str, tuple[str, str]] = {}
+    sem = get_upstream_semaphore()
 
     try:
         prepared_messages = [dict(m) for m in messages]
@@ -823,8 +856,8 @@ def stream_ai_response(
             ext = Path(att_filename).suffix.lower()
 
             if ext in TEXT_EXTENSIONS or att_mime_type.startswith("text/"):
-                with open(temp_path, "rb") as f:
-                    decoded = f.read().decode("utf-8", errors="replace")
+                raw_bytes = await asyncio.to_thread(Path(temp_path).read_bytes)
+                decoded = raw_bytes.decode("utf-8", errors="replace")
                 prepared_messages[-1]["content"] = (
                     f"{prepared_messages[-1]['content']}\n\n"
                     f"[Attached file: {att_filename}]\n```\n{decoded}\n```"
@@ -832,8 +865,8 @@ def stream_ai_response(
             elif att_mime_type.startswith("video/") or os.path.getsize(temp_path) >= INLINE_BYTES_LIMIT:
                 needs_files_api = True
             else:
-                with open(temp_path, "rb") as f:
-                    encoded = base64.b64encode(f.read()).decode("ascii")
+                raw_bytes = await asyncio.to_thread(Path(temp_path).read_bytes)
+                encoded = base64.b64encode(raw_bytes).decode("ascii")
                 inline_media_part = {"inlineData": {"mimeType": att_mime_type, "data": encoded}}
 
         full_messages = (
@@ -852,50 +885,52 @@ def stream_ai_response(
             has_attachment=bool(attachment),
         )
 
+        if sem.locked():
+            yield format_sse({"status": "Queued..."})
+
         last_error = "No AI models available."
         seen_status_codes: list[int] = []
         total_keys = len(rotated_keys)
 
-        for model in build_model_candidates():
-            for key_slot, api_key in rotated_keys:
-                model_search_enabled = use_web_search
-                media_part = inline_media_part
-                if needs_files_api:
-                    if api_key not in uploaded_by_key:
-                        try:
-                            uploaded_by_key[api_key] = _upload_to_gemini_files_api(
-                                api_key, temp_path, att_filename, att_mime_type
+        async with sem:
+            for model in build_model_candidates():
+                for key_slot, api_key in rotated_keys:
+                    model_search_enabled = use_web_search
+                    media_part = inline_media_part
+                    if needs_files_api:
+                        if api_key not in uploaded_by_key:
+                            try:
+                                uploaded_by_key[api_key] = await _upload_to_gemini_files_api_async(
+                                    api_key, temp_path, att_filename, att_mime_type
+                                )
+                            except Exception as exc:
+                                last_error = str(exc)
+                                advance_active_api_key(key_slot, total_keys)
+                                continue
+                        _, file_uri = uploaded_by_key[api_key]
+                        media_part = {"fileData": {"mimeType": att_mime_type, "fileUri": file_uri}}
+
+                    for attempt in range(2):
+                        outcome: dict[str, Any] = {}
+                        collected_tokens: list[str] = []
+                        if use_gemini_native:
+                            gen = _stream_single_gemini_native_async(
+                                api_key,
+                                model,
+                                system_prompt,
+                                prepared_messages,
+                                media_part,
+                                model_search_enabled,
+                                outcome,
                             )
-                        except Exception as exc:
-                            last_error = str(exc)
-                            advance_active_api_key(key_slot, total_keys)
-                            continue
-                    _, file_uri = uploaded_by_key[api_key]
-                    media_part = {"fileData": {"mimeType": att_mime_type, "fileUri": file_uri}}
+                        else:
+                            headers = {
+                                "Authorization": f"Bearer {api_key}",
+                                "Content-Type": "application/json",
+                            }
+                            gen = _stream_single_model_async(api_url, headers, model, full_messages, outcome)
 
-                for attempt in range(2):
-                    if use_gemini_native:
-                        gen = _stream_single_gemini_native(
-                            api_key,
-                            model,
-                            system_prompt,
-                            prepared_messages,
-                            media_part,
-                            use_web_search=model_search_enabled,
-                        )
-                    else:
-                        headers = {
-                            "Authorization": f"Bearer {api_key}",
-                            "Content-Type": "application/json",
-                        }
-                        gen = _stream_single_model(api_url, headers, model, full_messages)
-
-                    collected_tokens: list[str] = []
-                    sources: list[dict[str, str]] = []
-                    searched_web = False
-                    try:
-                        while True:
-                            sse_chunk = next(gen)
+                        async for sse_chunk in gen:
                             if '"token":' in sse_chunk:
                                 try:
                                     parsed = json.loads(sse_chunk[len("data:"):].strip())
@@ -904,78 +939,77 @@ def stream_ai_response(
                                 except json.JSONDecodeError:
                                     pass
                             yield sse_chunk
-                    except StopIteration as stop:
-                        if use_gemini_native:
-                            (
-                                status_kind,
-                                status_code,
-                                err_msg,
-                                emitted_token,
-                                sources,
-                                searched_web,
-                            ) = stop.value
+
+                        status_kind = outcome.get("kind", "retryable")
+                        status_code = int(outcome.get("status_code") or 0)
+                        err_msg = str(outcome.get("err_msg") or "")
+                        emitted_token = bool(outcome.get("emitted_token"))
+                        sources = list(outcome.get("sources") or [])
+                        searched_web = bool(outcome.get("searched_web"))
+
+                        if status_kind == "retry_without_search":
+                            model_search_enabled = False
+                            continue
+
+                        if status_kind == "ok":
+                            full_reply = "".join(collected_tokens)
+                            saved_assistant_id = None
+                            if chat_id and full_reply:
+                                if is_retry:
+                                    saved_assistant_id = await asyncio.to_thread(
+                                        replace_assistant_message,
+                                        chat_id,
+                                        full_reply,
+                                        retry_message_id,
+                                        sources or None,
+                                    )
+                                else:
+                                    saved_assistant_id = await asyncio.to_thread(
+                                        save_message_row,
+                                        chat_id,
+                                        "assistant",
+                                        full_reply,
+                                        None,
+                                        sources or None,
+                                    )
+                            yield format_sse({
+                                "done": True,
+                                "chat_id": chat_id,
+                                "chat_title": chat_title,
+                                "assistant_message_id": saved_assistant_id,
+                                "searched_web": searched_web,
+                                "sources": sources,
+                            })
+                            return
+
+                        last_error = err_msg
+                        seen_status_codes.append(status_code)
+                        print(
+                            f"[Spark AI] Key#{key_slot} Model {model} failed (status={status_code}); rotating silently.",
+                            flush=True,
+                        )
+
+                        if emitted_token:
+                            yield format_sse({"error": format_friendly_api_error(seen_status_codes, last_error)})
+                            return
+
+                        if status_code == 404 or is_key_rotation_error(status_code, last_error):
+                            advance_active_api_key(key_slot, total_keys)
+                            if status_code in (429, 503) and attempt == 0:
+                                await asyncio.sleep(compute_backoff_delay(attempt))
+                            break
+
+                        if attempt == 0:
+                            await asyncio.sleep(compute_backoff_delay(attempt))
                         else:
-                            status_kind, status_code, err_msg, emitted_token = stop.value
-
-                    if status_kind == "retry_without_search":
-                        model_search_enabled = False
-                        continue
-
-                    if status_kind == "ok":
-                        full_reply = "".join(collected_tokens)
-                        saved_assistant_id = None
-                        if chat_id and full_reply:
-                            if is_retry:
-                                saved_assistant_id = replace_assistant_message(
-                                    chat_id,
-                                    full_reply,
-                                    target_message_id=retry_message_id,
-                                    sources=sources or None,
-                                )
-                            else:
-                                saved_assistant_id = save_message_row(
-                                    chat_id,
-                                    "assistant",
-                                    full_reply,
-                                    sources=sources or None,
-                                )
-                        yield format_sse({
-                            "done": True,
-                            "chat_id": chat_id,
-                            "chat_title": chat_title,
-                            "assistant_message_id": saved_assistant_id,
-                            "searched_web": searched_web,
-                            "sources": sources,
-                        })
-                        return
-
-                    last_error = err_msg
-                    seen_status_codes.append(status_code)
-                    print(
-                        f"[Spark AI] Key#{key_slot} Model {model} failed (status={status_code}); rotating silently.",
-                        flush=True,
-                    )
-
-                    if emitted_token:
-                        yield format_sse({"error": format_friendly_api_error(seen_status_codes, last_error)})
-                        return
-
-                    # Rotate immediately to the next API key on quota/rate-limit/invalid-key/model errors.
-                    if status_code == 404 or is_key_rotation_error(status_code, last_error):
-                        advance_active_api_key(key_slot, total_keys)
-                        break
-
-                    if attempt == 0:
-                        time.sleep(0.4)
-                    else:
-                        advance_active_api_key(key_slot, total_keys)
+                            advance_active_api_key(key_slot, total_keys)
 
         yield format_sse({"error": format_friendly_api_error(seen_status_codes, last_error)})
     except Exception as exc:
         yield format_sse({"error": format_friendly_api_error([], str(exc))})
     finally:
         for used_key, (remote_file_name, _) in uploaded_by_key.items():
-            _delete_gemini_file(used_key, remote_file_name)
+            await _delete_gemini_file_async(used_key, remote_file_name)
         if temp_path and os.path.exists(temp_path):
             try:
                 os.unlink(temp_path)
@@ -983,102 +1017,91 @@ def stream_ai_response(
                 pass
 
 
+_CACHED_INDEX_HTML: str | None = None
+
+
 @app.get("/")
-def index():
-    """Render the Spark AI chat interface."""
-    return render_template("index.html")
+async def index():
+    """Render the Spark AI chat interface (cached in memory outside dev debug)."""
+    global _CACHED_INDEX_HTML
+    if SPARK_DEV_DEBUG:
+        return await render_template("index.html")
+    if _CACHED_INDEX_HTML is None:
+        _CACHED_INDEX_HTML = await render_template("index.html")
+    return Response(_CACHED_INDEX_HTML, mimetype="text/html; charset=utf-8")
+
+
+@app.get("/download")
+async def download_zip():
+    """Download SparkAI.zip directly from the running server."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Archive download is disabled in PUBLIC_MODE."}), 403
+    zip_path = BASE_DIR / "SparkAI.zip"
+    if not zip_path.is_file():
+        return jsonify({"error": "SparkAI.zip not found."}), 404
+    return await send_file(zip_path, as_attachment=True, attachment_name="SparkAI.zip")
 
 
 @app.get("/chats")
-def list_chats():
-    """Return all saved chat sessions ordered by most recently updated."""
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, title, created_at, updated_at
-            FROM chats
-            ORDER BY updated_at DESC, rowid DESC
-            """
-        ).fetchall()
-    return jsonify({"chats": [dict(r) for r in rows]})
+async def list_chats():
+    """Return saved chat sessions ordered by most recently updated (session-scoped in PUBLIC_MODE)."""
+    owner_scope = g.agentk_session_id if PUBLIC_MODE else None
+    chats = await asyncio.to_thread(list_all_chats, owner_scope)
+    return jsonify({"chats": chats})
 
 
 @app.post("/chats")
-def create_chat():
+async def create_chat():
     """Create a new empty chat session and return its id and title."""
-    payload = request.get_json(silent=True) or {}
+    payload = await request.get_json(silent=True) or {}
     title = payload.get("title") if isinstance(payload.get("title"), str) else "New Chat"
-    chat = create_chat_row(title)
-    return jsonify(chat), 201
+    owner = g.agentk_session_id if PUBLIC_MODE else ""
+    chat_row = await asyncio.to_thread(create_chat_row, title, owner)
+    return jsonify(chat_row), 201
 
 
 @app.get("/chats/<chat_id>")
-def get_chat(chat_id: str):
+async def get_chat(chat_id: str):
     """Return metadata and chronological messages for a saved chat."""
-    chat = get_chat_row(chat_id)
-    if not chat:
+    owner_scope = g.agentk_session_id if PUBLIC_MODE else None
+    chat_row = await asyncio.to_thread(get_chat_row, chat_id, owner_scope)
+    if not chat_row:
         return jsonify({"error": "Chat not found."}), 404
 
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, chat_id, role, content, attachment_info, sources_json, created_at
-            FROM messages
-            WHERE chat_id = ?
-            ORDER BY id ASC
-            """,
-            (chat_id,),
-        ).fetchall()
-    messages_out = []
-    for r in rows:
-        item = dict(r)
-        raw_sources = item.pop("sources_json", None)
-        try:
-            item["sources"] = json.loads(raw_sources) if raw_sources else []
-        except json.JSONDecodeError:
-            item["sources"] = []
-        item["searched_web"] = bool(item["sources"])
-        messages_out.append(item)
-    return jsonify({"chat": chat, "messages": messages_out})
+    msgs = await asyncio.to_thread(get_chat_messages, chat_id)
+    return jsonify({"chat": chat_row, "messages": msgs})
 
 
 @app.patch("/chats/<chat_id>")
-def rename_chat(chat_id: str):
+async def rename_chat(chat_id: str):
     """Rename a saved chat's title."""
-    chat = get_chat_row(chat_id)
-    if not chat:
+    owner_scope = g.agentk_session_id if PUBLIC_MODE else None
+    chat_row = await asyncio.to_thread(get_chat_row, chat_id, owner_scope)
+    if not chat_row:
         return jsonify({"error": "Chat not found."}), 404
 
-    payload = request.get_json(silent=True) or {}
+    payload = await request.get_json(silent=True) or {}
     new_title = payload.get("title")
     if not isinstance(new_title, str) or not new_title.strip():
         return jsonify({"error": "Chat title must be a non-empty string."}), 400
 
-    clean_title = new_title.strip()[:80]
-    with get_db() as conn:
-        conn.execute("UPDATE chats SET title = ? WHERE id = ?", (clean_title, chat_id))
-        conn.commit()
-    updated = get_chat_row(chat_id)
+    updated = await asyncio.to_thread(rename_chat_row, chat_id, new_title, owner_scope)
     return jsonify({"chat": updated})
 
 
 @app.delete("/chats/<chat_id>")
-def delete_chat(chat_id: str):
+async def delete_chat(chat_id: str):
     """Delete a chat session and all of its messages."""
-    chat = get_chat_row(chat_id)
-    if not chat:
+    owner_scope = g.agentk_session_id if PUBLIC_MODE else None
+    deleted = await asyncio.to_thread(delete_chat_row, chat_id, owner_scope)
+    if not deleted:
         return jsonify({"error": "Chat not found."}), 404
-
-    with get_db() as conn:
-        conn.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
-        conn.execute("DELETE FROM chats WHERE id = ?", (chat_id,))
-        conn.commit()
     return jsonify({"deleted": True, "id": chat_id})
 
 
 @app.post("/api/chat")
-def chat():
-    """Accept JSON or multipart/form-data chat request, persist to SQLite, and stream reply."""
+async def chat():
+    """Accept JSON or multipart/form-data chat request, persist to DB, and stream non-blocking SSE."""
     attachment = None
     chat_id = None
     is_retry = False
@@ -1086,17 +1109,19 @@ def chat():
     web_search_mode = "auto"
 
     if request.content_type and "multipart/form-data" in request.content_type:
-        raw_messages_str = request.form.get("messages", "[]")
-        chat_id = (request.form.get("chat_id") or "").strip() or None
-        is_retry = (request.form.get("retry") or "").strip().lower() == "true"
-        web_search_mode = (request.form.get("web_search") or "auto").strip().lower()
+        form_data = await request.form
+        files_data = await request.files
+        raw_messages_str = form_data.get("messages", "[]")
+        chat_id = (form_data.get("chat_id") or "").strip() or None
+        is_retry = (form_data.get("retry") or "").strip().lower() == "true"
+        web_search_mode = (form_data.get("web_search") or "auto").strip().lower()
         try:
             raw_messages = json.loads(raw_messages_str)
             messages = sanitize_messages(raw_messages)
         except (json.JSONDecodeError, ValueError) as err:
             return jsonify({"error": str(err)}), 400
 
-        uploaded_file = request.files.get("file")
+        uploaded_file = files_data.get("file")
         if uploaded_file and uploaded_file.filename:
             filename = os.path.basename(uploaded_file.filename)
             suffix = Path(filename).suffix
@@ -1104,7 +1129,7 @@ def chat():
             fd, temp_path = tempfile.mkstemp(prefix="spark_upload_", suffix=suffix)
             os.close(fd)
             try:
-                uploaded_file.save(temp_path)
+                await uploaded_file.save(temp_path)
             except Exception as exc:
                 if os.path.exists(temp_path):
                     os.unlink(temp_path)
@@ -1115,7 +1140,7 @@ def chat():
                 "temp_path": temp_path,
             }
     else:
-        payload = request.get_json(silent=True) or {}
+        payload = await request.get_json(silent=True) or {}
         chat_id = (payload.get("chat_id") or "").strip() or None
         is_retry = bool(payload.get("retry"))
         web_search_mode = str(payload.get("web_search") or "auto").strip().lower()
@@ -1127,7 +1152,6 @@ def chat():
         except ValueError as err:
             return jsonify({"error": str(err)}), 400
 
-    incoming_chat_id = chat_id
     latest_user_prompt = messages[-1]["content"]
     attachment_info = None
     if attachment:
@@ -1135,47 +1159,37 @@ def chat():
         kind_label = "Photo" if mime.startswith("image/") else "Video" if mime.startswith("video/") else "File"
         attachment_info = f"{kind_label}: {attachment['filename']}"
 
-    chat_row = get_chat_row(chat_id) if chat_id else None
+    session_id = g.agentk_session_id
+    owner_scope = session_id if PUBLIC_MODE else None
+    chat_row = await asyncio.to_thread(get_chat_row, chat_id, owner_scope) if chat_id else None
     if chat_row is None:
         auto_title = generate_chat_title(
             latest_user_prompt, attachment["filename"] if attachment else None
         )
-        chat_row = create_chat_row(auto_title)
+        chat_row = await asyncio.to_thread(
+            create_chat_row, auto_title, session_id if PUBLIC_MODE else ""
+        )
         chat_id = chat_row["id"]
     elif chat_row["title"] == "New Chat" and not is_retry:
-        with get_db() as conn:
-            msg_count = conn.execute(
-                "SELECT COUNT(*) FROM messages WHERE chat_id = ?", (chat_id,)
-            ).fetchone()[0]
+        msg_count = await asyncio.to_thread(get_chat_message_count, chat_id)
         if msg_count == 0:
             auto_title = generate_chat_title(
                 latest_user_prompt, attachment["filename"] if attachment else None
             )
-            with get_db() as conn:
-                conn.execute("UPDATE chats SET title = ? WHERE id = ?", (auto_title, chat_id))
-                conn.commit()
+            await asyncio.to_thread(rename_chat_row, chat_id, auto_title, owner_scope)
             chat_row["title"] = auto_title
 
     user_message_id = None
     if is_retry:
         if retry_message_id is not None:
-            context_messages = get_context_before_message(
-                chat_id, retry_message_id, limit=CONTEXT_HISTORY_LIMIT + 1
+            context_messages = await asyncio.to_thread(
+                get_context_before_message, chat_id, retry_message_id, CONTEXT_HISTORY_LIMIT + 1
             )
         else:
-            with get_db() as conn:
-                last_asst = conn.execute(
-                    "SELECT id FROM messages WHERE chat_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1",
-                    (chat_id,),
-                ).fetchone()
-            if last_asst:
-                context_messages = get_context_before_message(
-                    chat_id, int(last_asst["id"]), limit=CONTEXT_HISTORY_LIMIT + 1
-                )
-            else:
-                context_messages = get_context_before_message(
-                    chat_id, None, limit=CONTEXT_HISTORY_LIMIT + 1
-                )
+            last_asst_id = await asyncio.to_thread(get_last_assistant_message_id, chat_id)
+            context_messages = await asyncio.to_thread(
+                get_context_before_message, chat_id, last_asst_id, CONTEXT_HISTORY_LIMIT + 1
+            )
         if not context_messages or context_messages[-1]["role"] != "user":
             context_messages = [
                 {"role": m["role"], "content": _truncate_text(m["content"])}
@@ -1183,41 +1197,124 @@ def chat():
             ] + [{"role": "user", "content": latest_user_prompt}]
         else:
             context_messages[-1] = {"role": "user", "content": latest_user_prompt}
-        prior_turns = context_messages[:-1]
     else:
-        user_message_id = save_message_row(
-            chat_id, "user", latest_user_prompt, attachment_info=attachment_info
+        user_message_id = await asyncio.to_thread(
+            save_message_row, chat_id, "user", latest_user_prompt, attachment_info
         )
-        prior_turns = get_context_before_message(
-            chat_id, user_message_id, limit=CONTEXT_HISTORY_LIMIT
+        prior_turns = await asyncio.to_thread(
+            get_context_before_message, chat_id, user_message_id, CONTEXT_HISTORY_LIMIT
         )
-        context_messages = prior_turns + [
-            {"role": "user", "content": latest_user_prompt}
-        ]
+        context_messages = prior_turns + [{"role": "user", "content": latest_user_prompt}]
 
-    with get_db() as conn:
-        total_rows = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE chat_id = ?", (chat_id,)
-        ).fetchone()[0]
-    print(
-        f"[Spark AI] incoming_chat_id={incoming_chat_id!r} | resolved_chat_id={chat_id!r} "
-        f"| total_db_rows={total_rows} | prior_turns={json.dumps(prior_turns, ensure_ascii=False)}",
-        flush=True,
-    )
+    public_mode_active = not is_host_tools_allowed()
+    chat_title = chat_row["title"]
+
+    async def _sse_body():
+        async for chunk in stream_ai_response_async(
+            context_messages,
+            attachment=attachment,
+            chat_id=chat_id,
+            chat_title=chat_title,
+            is_retry=is_retry,
+            retry_message_id=retry_message_id,
+            user_message_id=user_message_id,
+            web_search_mode=web_search_mode,
+            session_id=session_id,
+            public_mode=public_mode_active,
+        ):
+            yield chunk.encode("utf-8")
 
     return Response(
-        stream_with_context(
-            stream_ai_response(
-                context_messages,
-                attachment=attachment,
+        _sse_body(),
+        content_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post("/api/agent/approve")
+async def approve_agent_action():
+    """Resume an interrupted Agent K tool workflow asynchronously after Approve/Reject."""
+    payload = await request.get_json(silent=True) or {}
+    approval_id = str(payload.get("approval_id") or "").strip()
+    decision = str(payload.get("decision") or "").strip().lower()
+    is_retry = bool(payload.get("retry"))
+    raw_retry_id = payload.get("message_id")
+    retry_message_id = raw_retry_id if isinstance(raw_retry_id, int) else None
+
+    if not approval_id or decision not in ("approve", "approved", "reject", "rejected"):
+        return jsonify({"error": "Invalid approval_id or decision."}), 400
+
+    approval = await asyncio.to_thread(complete_pending_approval, approval_id, decision)
+    if not approval:
+        return jsonify({"error": "Approval request not found or already resolved."}), 404
+
+    chat_id = approval.get("chat_id")
+    thread_id = approval["thread_id"]
+    session_id = g.agentk_session_id
+    owner_scope = session_id if PUBLIC_MODE else None
+    chat_row = await asyncio.to_thread(get_chat_row, chat_id, owner_scope) if chat_id else None
+    if PUBLIC_MODE and chat_id and not chat_row:
+        return jsonify({"error": "Approval request forbidden for this session."}), 403
+    chat_title = chat_row["title"] if chat_row else "New Chat"
+    approved_decision = approval["decision"]
+
+    async def _stream_resumed():
+        try:
+            if chat_id:
+                yield format_sse({
+                    "meta": {
+                        "chat_id": chat_id,
+                        "chat_title": chat_title,
+                    }
+                }).encode("utf-8")
+            async for event in resume_agent_approval_async(
+                thread_id,
+                approved_decision,
                 chat_id=chat_id,
-                chat_title=chat_row["title"],
-                is_retry=is_retry,
-                retry_message_id=retry_message_id,
-                user_message_id=user_message_id,
-                web_search_mode=web_search_mode,
-            )
-        ),
+                session_id=session_id,
+            ):
+                if event.get("done"):
+                    reply = (event.get("reply") or "").strip()
+                    sources = event.get("sources") or []
+                    saved_assistant_id = None
+                    if chat_id and reply:
+                        if is_retry:
+                            saved_assistant_id = await asyncio.to_thread(
+                                replace_assistant_message,
+                                chat_id,
+                                reply,
+                                retry_message_id,
+                                sources or None,
+                            )
+                        else:
+                            saved_assistant_id = await asyncio.to_thread(
+                                save_message_row,
+                                chat_id,
+                                "assistant",
+                                reply,
+                                None,
+                                sources or None,
+                            )
+                    yield format_sse({
+                        "done": True,
+                        "chat_id": chat_id,
+                        "chat_title": chat_title,
+                        "assistant_message_id": saved_assistant_id,
+                        "searched_web": bool(sources),
+                        "sources": sources,
+                        "model_used": event.get("model_used", ""),
+                        "used_fallback": bool(event.get("used_fallback")),
+                    }).encode("utf-8")
+                    return
+                yield format_sse(event).encode("utf-8")
+        except Exception as exc:
+            yield format_sse({"error": format_agent_error(str(exc))}).encode("utf-8")
+
+    return Response(
+        _stream_resumed(),
         content_type="text/event-stream; charset=utf-8",
         headers={
             "Cache-Control": "no-cache",
@@ -1250,27 +1347,35 @@ async def _synthesize_edge_tts_async(text: str, voice: str) -> bytes:
     return audio_bytes
 
 
-def synthesize_tts_audio(text: str) -> bytes:
-    """Generate MP3 audio via edge-tts with automatic gTTS fallback."""
+async def synthesize_tts_audio_async(text: str) -> bytes:
+    """Generate MP3 audio asynchronously via edge-tts with automatic gTTS fallback."""
     has_tamil = bool(TAMIL_CHAR_RE.search(text))
     edge_voice = "ta-IN-PallaviNeural" if has_tamil else "en-IN-NeerjaNeural"
     gtts_lang = "ta" if has_tamil else "en"
 
     try:
-        return asyncio.run(_synthesize_edge_tts_async(text, edge_voice))
+        return await _synthesize_edge_tts_async(text, edge_voice)
     except Exception:
-        buffer = io.BytesIO()
-        gTTS(text=text, lang=gtts_lang).write_to_fp(buffer)
-        audio_bytes = buffer.getvalue()
-        if not audio_bytes:
-            raise RuntimeError("gTTS returned empty audio.")
-        return audio_bytes
+        def _gtts_sync() -> bytes:
+            buffer = io.BytesIO()
+            gTTS(text=text, lang=gtts_lang).write_to_fp(buffer)
+            audio_bytes = buffer.getvalue()
+            if not audio_bytes:
+                raise RuntimeError("gTTS returned empty audio.")
+            return audio_bytes
+
+        return await asyncio.to_thread(_gtts_sync)
+
+
+def synthesize_tts_audio(text: str) -> bytes:
+    """Synchronous TTS wrapper kept for desktop background callers."""
+    return asyncio.run(synthesize_tts_audio_async(text))
 
 
 @app.post("/tts")
-def tts():
+async def tts():
     """Convert AI response text into MP3 speech (Tamil or English)."""
-    payload = request.get_json(silent=True) or {}
+    payload = await request.get_json(silent=True) or {}
     raw_text = payload.get("text")
     if not isinstance(raw_text, str):
         return jsonify({"error": "Text must be a string."}), 400
@@ -1280,7 +1385,7 @@ def tts():
         return jsonify({"error": "No speakable text provided."}), 400
 
     try:
-        audio_bytes = synthesize_tts_audio(cleaned_text)
+        audio_bytes = await synthesize_tts_audio_async(cleaned_text)
     except Exception as exc:
         return jsonify({"error": f"Text-to-Speech failed: {exc}"}), 502
 
@@ -1317,8 +1422,8 @@ TRANSCRIPTION_PROMPTS = {
 }
 
 
-def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str, mode: str) -> str:
-    """Transcribe uploaded audio bytes using silent API-key rotation and fallback models."""
+async def transcribe_audio_with_gemini_async(audio_bytes: bytes, mime_type: str, mode: str) -> str:
+    """Transcribe uploaded audio bytes asynchronously using pooled httpx and key rotation."""
     rotated_keys = get_rotated_api_keys()
     if not rotated_keys:
         raise RuntimeError("No API keys configured in the .env file.")
@@ -1335,17 +1440,16 @@ def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str, mode: str) 
             ext = mimetypes.guess_extension(clean_mime) or ".webm"
             fd, temp_path = tempfile.mkstemp(prefix="spark_audio_", suffix=ext)
             os.close(fd)
-            with open(temp_path, "wb") as f:
-                f.write(audio_bytes)
+            await asyncio.to_thread(Path(temp_path).write_bytes, audio_bytes)
         else:
             encoded = base64.b64encode(audio_bytes).decode("ascii")
             inline_part = {"inlineData": {"mimeType": clean_mime, "data": encoded}}
 
-        def _build_transcribe_req(model: str, api_key: str):
+        async def _build_transcribe_req(model: str, api_key: str):
             if needs_files_api:
                 if api_key not in uploaded_by_key:
                     ext = Path(temp_path).suffix or ".webm"
-                    uploaded_by_key[api_key] = _upload_to_gemini_files_api(
+                    uploaded_by_key[api_key] = await _upload_to_gemini_files_api_async(
                         api_key, temp_path, f"voice{ext}", clean_mime
                     )
                 _, file_uri = uploaded_by_key[api_key]
@@ -1367,7 +1471,7 @@ def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str, mode: str) 
             }
             return f"{GEMINI_API_BASE}/models/{model}:generateContent", headers, payload, (10, 90)
 
-        data = call_gemini_with_rotation(_build_transcribe_req)
+        data = await call_gemini_with_rotation_async(_build_transcribe_req)
         candidates = data.get("candidates") or []
         if candidates:
             parts = (candidates[0].get("content") or {}).get("parts") or []
@@ -1378,7 +1482,7 @@ def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str, mode: str) 
         return ""
     finally:
         for used_key, (remote_file_name, _) in uploaded_by_key.items():
-            _delete_gemini_file(used_key, remote_file_name)
+            await _delete_gemini_file_async(used_key, remote_file_name)
         if temp_path and os.path.exists(temp_path):
             try:
                 os.unlink(temp_path)
@@ -1386,34 +1490,195 @@ def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str, mode: str) 
                 pass
 
 
+def transcribe_audio_with_gemini(audio_bytes: bytes, mime_type: str, mode: str) -> str:
+    """Synchronous transcription wrapper kept for desktop_voice_assistant.py."""
+    return asyncio.run(transcribe_audio_with_gemini_async(audio_bytes, mime_type, mode))
+
+
 @app.post("/transcribe")
-def transcribe():
+async def transcribe():
     """Transcribe recorded voice audio in Auto, Tamil, English, or Tanglish mode."""
-    audio_file = request.files.get("audio")
+    files_data = await request.files
+    form_data = await request.form
+    audio_file = files_data.get("audio")
     if not audio_file:
         return jsonify({"error": "No audio file received."}), 400
 
-    audio_bytes = audio_file.read()
+    audio_bytes = await asyncio.to_thread(audio_file.read)
     if not audio_bytes:
         return jsonify({"error": "Recorded audio is empty."}), 400
 
-    mode = (request.form.get("mode") or "auto").strip().lower()
+    mode = (form_data.get("mode") or "auto").strip().lower()
     if mode not in TRANSCRIPTION_PROMPTS:
         mode = "auto"
 
     mime_type = audio_file.mimetype or "audio/webm"
     try:
-        text = transcribe_audio_with_gemini(audio_bytes, mime_type, mode)
+        text = await transcribe_audio_with_gemini_async(audio_bytes, mime_type, mode)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 502
 
     return jsonify({"text": text})
 
 
+@app.post("/stop_agent")
+async def stop_agent():
+    """Cancel active LangGraph execution and live stream scoped to the requesting chat/session."""
+    payload = await request.get_json(silent=True) or {}
+    stop_stream = payload.get("stop_stream", True)
+    chat_id = (payload.get("chat_id") or "").strip() or None
+    session_id = g.agentk_session_id
+    cancelled = stop_agent_tasks(
+        chat_id=chat_id,
+        session_id=session_id,
+        stop_stream=bool(stop_stream),
+    )
+    return jsonify({"stopped": True, "cancelled_threads": cancelled})
+
+
+@app.get("/api/live/frame")
+async def live_frame():
+    """Return a single latest JPEG screenshot frame for the See Live console."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Live desktop stream is disabled in PUBLIC_MODE."}), 403
+    mode = (request.args.get("mode") or "auto").strip().lower()
+    jpeg_bytes, source_label = await asyncio.to_thread(capture_live_jpeg, mode)
+    return Response(
+        jpeg_bytes,
+        mimetype="image/jpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "X-Live-Source": source_label,
+        },
+    )
+
+
+@app.get("/api/live/stream")
+async def live_stream():
+    """Stream continuous 15-20 fps MJPEG frames asynchronously via ASGI."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Live desktop stream is disabled in PUBLIC_MODE."}), 403
+    mode = (request.args.get("mode") or "auto").strip().lower()
+    chat_id = (request.args.get("chat_id") or "").strip() or None
+    session_id = g.agentk_session_id
+
+    async def _mjpeg_async():
+        gen = stream_mjpeg_frames(mode, chat_id=chat_id, session_id=session_id)
+        try:
+            while True:
+                try:
+                    chunk = await asyncio.to_thread(next, gen)
+                except StopIteration:
+                    break
+                yield chunk
+        finally:
+            try:
+                gen.close()
+            except Exception:
+                pass
+
+    return Response(
+        _mjpeg_async(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache, no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/live/status")
+async def live_status():
+    """Return whether the user currently holds manual control."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Live desktop control is disabled in PUBLIC_MODE."}), 403
+    return jsonify({"in_control": is_user_in_control()})
+
+
+@app.post("/api/live/take-control")
+async def live_take_control():
+    """Pause automated mouse/keyboard actions and focus the active target window."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Live desktop control is disabled in PUBLIC_MODE."}), 403
+    focused_window = await asyncio.to_thread(pause_for_user_control)
+    return jsonify({"in_control": True, "window": focused_window})
+
+
+@app.post("/api/live/resume")
+async def live_resume_agent():
+    """Hand control back to Agent K so paused automation resumes."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Live desktop control is disabled in PUBLIC_MODE."}), 403
+    await asyncio.to_thread(resume_agent_control)
+    return jsonify({"in_control": False})
+
+
+@app.post("/api/live/input")
+async def live_forward_input():
+    """Forward manual clicks or keyboard input from the web live view while user is in control."""
+    if not is_host_tools_allowed():
+        return jsonify({"error": "Live desktop control is disabled in PUBLIC_MODE."}), 403
+    payload = await request.get_json(silent=True) or {}
+    try:
+        outcome = await asyncio.to_thread(forward_user_input, payload)
+        return jsonify({"ok": True, "outcome": outcome})
+    except PermissionError as err:
+        return jsonify({"error": str(err)}), 409
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 500
+
+
+@app.get("/api/reminders")
+async def api_list_reminders():
+    """Return pending reminders and any newly fired notifications."""
+    if not is_host_tools_allowed():
+        return jsonify({"pending": [], "fired_notifications": []})
+    from agent.memory import list_reminders
+    from scheduler_service import pop_fired_notifications
+
+    pending = await asyncio.to_thread(list_reminders, "pending")
+    fired = await asyncio.to_thread(pop_fired_notifications)
+    return jsonify({
+        "pending": pending,
+        "fired_notifications": fired,
+    })
+
+
 if __name__ == "__main__":
+    import uvicorn
+    from scheduler_service import start_scheduler
+
+    host = (os.getenv("HOST") or "0.0.0.0").strip()
     port = int((os.getenv("PORT") or "5000").strip())
-    no_debug = os.getenv("SPARK_NO_DEBUG", "").strip() == "1"
-    if no_debug:
-        app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+    if SPARK_DEV_DEBUG:
+        start_scheduler()
+        uvicorn.run(
+            "app:app",
+            host=host,
+            port=port,
+            reload=True,
+            log_level="info",
+        )
     else:
-        app.run(host="0.0.0.0", port=port, debug=True)
+        start_scheduler()
+        workers = int((os.getenv("UVICORN_WORKERS") or ("4" if is_postgres_enabled() else "1")).strip())
+        backlog = int((os.getenv("ASGI_BACKLOG") or "2048").strip())
+        limit_concurrency = int((os.getenv("ASGI_LIMIT_CONCURRENCY") or "1024").strip())
+        timeout_keep_alive = int((os.getenv("ASGI_KEEPALIVE") or "65").strip())
+        print(
+            f"[Agent K] Serving async ASGI (Quart + Uvicorn) on http://{host}:{port} "
+            f"(workers={workers}, backlog={backlog}, limit_concurrency={limit_concurrency}, "
+            f"public_mode={PUBLIC_MODE}, db={'postgres' if is_postgres_enabled() else 'sqlite-wal'})",
+            flush=True,
+        )
+        uvicorn.run(
+            "app:app",
+            host=host,
+            port=port,
+            workers=workers,
+            backlog=backlog,
+            limit_concurrency=limit_concurrency,
+            timeout_keep_alive=timeout_keep_alive,
+            access_log=False,
+        )

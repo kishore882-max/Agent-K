@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Spark AI</title>
+  <title>Agent K</title>
   <link rel="icon" type="image/x-icon" href="{{ url_for('static', filename='spark_logo.ico') }}" />
   <link rel="icon" type="image/png" href="{{ url_for('static', filename='spark_logo.png') }}" />
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
@@ -13,8 +13,12 @@
     <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
     <aside id="sidebar" class="sidebar" aria-label="Chat history">
       <div class="sidebar-top">
-        <button id="sidebar-new-chat-btn" class="sidebar-new-chat-btn" type="button">
-          + New Chat
+        <button id="sidebar-new-chat-btn" class="sidebar-new-chat-btn sheen-pill-btn" type="button" data-route="/">
+          <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+          <span class="sheen-label-text">New Chat</span>
         </button>
       </div>
       <div class="sidebar-section-label">Recent Chats</div>
@@ -26,7 +30,7 @@
         <div class="top-left">
           <button
             id="sidebar-toggle-btn"
-            class="sidebar-toggle-btn"
+            class="sidebar-toggle-btn sheen-pill-btn sheen-icon-btn"
             type="button"
             title="Toggle chat history"
             aria-label="Toggle chat history"
@@ -39,33 +43,48 @@
             </svg>
           </button>
           <div class="brand">
-            <img src="{{ url_for('static', filename='spark_logo.png') }}" alt="Spark AI" class="brand-logo" />
+            <img src="{{ url_for('static', filename='spark_logo.png') }}" alt="Agent K" class="brand-logo" />
             <div>
-              <h1>Spark AI</h1>
-              <p class="subtitle">தமிழ் &amp; English Assistant</p>
+              <h1>Agent K</h1>
+              <p class="subtitle">தமிழ் &amp; English Autonomous Agent</p>
             </div>
           </div>
         </div>
-        <button id="new-chat-btn" class="new-chat-btn" type="button" title="Start a new conversation">
-          + New Chat
-        </button>
+        <div class="top-actions">
+          <a
+            id="live-nav-btn"
+            href="#live-console"
+            class="live-nav-btn sheen-pill-btn"
+            data-nav="same-tab"
+            title="View active Live Console in this tab"
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+            <span class="sheen-label-text">Live View</span>
+          </a>
+          <button id="new-chat-btn" class="new-chat-btn sheen-pill-btn" type="button" data-route="/" title="Start a new conversation">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+            <span class="sheen-label-text">New Chat</span>
+          </button>
+        </div>
       </header>
 
     <main id="chat-messages" class="chat-messages" aria-live="polite">
-      <section id="welcome-screen" class="welcome-screen">
-        <img src="{{ url_for('static', filename='spark_logo.png') }}" alt="Spark AI" class="welcome-logo" />
-        <h2>வணக்கம்! I'm Spark AI</h2>
-        <p>தமிழிலோ, English-லோ, அல்லது இரண்டையும் கலந்து கேளுங்கள்.</p>
-        <div class="starter-chips">
-          <button type="button" class="chip" data-prompt="தமிழில் ஒரு குட்டி கதை சொல்லு.">
-            தமிழில் ஒரு குட்டி கதை சொல்லு
-          </button>
-          <button type="button" class="chip" data-prompt="Explain how Python Flask works in simple words.">
-            Explain Flask in simple words
-          </button>
-          <button type="button" class="chip" data-prompt="ஒரு சின்ன Python function எழுதி explain பண்ணு.">
-            Python function with Tamil + English explanation
-          </button>
+      <section id="welcome-screen" class="welcome-screen particle-welcome">
+        <div id="particle-title-root" class="particle-title-shell" data-text="What will you create today?">
+          <div class="particle-glow-mask" aria-hidden="true">
+            <div class="particle-blob particle-blob-1"></div>
+            <div class="particle-blob particle-blob-2"></div>
+            <div class="particle-blob particle-blob-3"></div>
+          </div>
+          <canvas id="particle-title-canvas" aria-hidden="true" class="particle-title-canvas"></canvas>
+          <h2 id="particle-title-heading" class="particle-sr-only">What will you create today?</h2>
         </div>
       </section>
     </main>
@@ -82,9 +101,9 @@
 
         <textarea
           id="user-input"
-          rows="2"
-          placeholder="Message Spark AI... (தமிழ் அல்லது English-ல type பண்ணுங்க)"
-          aria-label="Message Spark AI"
+          rows="1"
+          placeholder="Ask me anything..."
+          aria-label="Message Agent K"
         ></textarea>
 
         <div class="composer-toolbar">
@@ -93,7 +112,7 @@
               <button
                 id="attach-btn"
                 type="button"
-                class="attach-btn"
+                class="attach-btn sheen-pill-btn sheen-icon-btn"
                 title="Add photo, video, file, or avatar"
                 aria-label="Add attachment"
                 aria-expanded="false"
@@ -143,7 +162,7 @@
             <button
               id="web-search-btn"
               type="button"
-              class="web-search-btn auto"
+              class="web-search-btn sheen-pill-btn auto"
               title="Live Web Search: Auto (uses search for current events). Click to toggle."
               aria-label="Live Web Search mode: Auto"
             >
@@ -152,12 +171,12 @@
                 <line x1="2" y1="12" x2="22" y2="12"></line>
                 <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
               </svg>
-              <span>Web: Auto</span>
+              <span class="sheen-label-text">Web: Auto</span>
             </button>
 
             <select
               id="voice-mode-select"
-              class="voice-lang-btn voice-mode-select"
+              class="voice-lang-btn glow-pill-btn voice-mode-select"
               title="Voice transcription language mode"
               aria-label="Voice transcription language mode"
             >
@@ -172,7 +191,7 @@
             <button
               id="mic-btn"
               type="button"
-              class="mic-btn"
+              class="mic-btn sheen-pill-btn sheen-icon-btn"
               title="Voice input"
               aria-label="Start voice input"
               aria-pressed="false"
@@ -184,8 +203,9 @@
                 <line x1="8" y1="21" x2="16" y2="21"></line>
               </svg>
             </button>
-            <button id="send-btn" type="submit" class="send-btn" aria-label="Send message">
-              Send
+            <button id="send-btn" type="submit" class="send-btn sheen-pill-btn" aria-label="Send message" title="Send message">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M5 12l7-7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"></path></svg>
+              <span class="sheen-label-text">Send</span>
             </button>
           </div>
         </div>
